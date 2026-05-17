@@ -55,9 +55,7 @@ fn new_proc_search(search_id: u64) -> BottomWidget {
 
 impl Row {
     pub fn convert_row_to_bottom_row(
-        &self, iter_id: &mut u64, total_height_ratio: &mut u16, default_widget_id: &mut u64,
-        default_widget_type: &Option<BottomWidgetType>, default_widget_count: &mut u64,
-        cpu_left_legend: bool,
+        &self, iter_id: &mut u64, total_height_ratio: &mut u16, cpu_left_legend: bool,
     ) -> OptionResult<BottomRow> {
         // TODO: In the future we want to also add percentages.
         // But for MVP, we aren't going to bother.
@@ -71,34 +69,19 @@ impl Row {
             for row_child in row_children {
                 match row_child {
                     RowChildren::Widget(widget) => {
-                        *iter_id += 1;
+                        let widget_type = widget.widget_type.parse::<BottomWidgetType>()?;
                         let width_ratio = widget.ratio.unwrap_or(1);
                         total_col_ratio += width_ratio;
-                        let widget_type = widget.widget_type.parse::<BottomWidgetType>()?;
-
-                        if let Some(default_widget_type_val) = default_widget_type {
-                            if *default_widget_type_val == widget_type && *default_widget_count > 0
-                            {
-                                *default_widget_count -= 1;
-                                if *default_widget_count == 0 {
-                                    *default_widget_id = *iter_id;
-                                }
-                            }
-                        } else {
-                            // Check default flag
-                            if let Some(default_widget_flag) = widget.default {
-                                if default_widget_flag {
-                                    *default_widget_id = *iter_id;
-                                }
-                            }
-                        }
 
                         children.push(match widget_type {
                             BottomWidgetType::Cpu => {
+                                *iter_id += 1;
+                                let _cpu_id = *iter_id;
                                 BottomCol::new(vec![new_cpu(cpu_left_legend, iter_id)])
                                     .ratio(width_ratio)
                             }
                             BottomWidgetType::Proc => {
+                                *iter_id += 1;
                                 let proc_id = *iter_id;
                                 let proc_search_id = *iter_id + 1;
                                 *iter_id += 2;
@@ -115,11 +98,15 @@ impl Row {
                                 .total_col_row_ratio(2)
                                 .ratio(width_ratio)
                             }
-                            _ => BottomCol::new(vec![BottomColRow::new(vec![BottomWidget::new(
-                                widget_type,
-                                *iter_id,
-                            )])])
-                            .ratio(width_ratio),
+                            _ => {
+                                *iter_id += 1;
+                                let widget_id = *iter_id;
+                                BottomCol::new(vec![BottomColRow::new(vec![BottomWidget::new(
+                                    widget_type,
+                                    widget_id,
+                                )])])
+                                .ratio(width_ratio)
+                            }
                         });
                     }
                     RowChildren::Col { ratio, child } => {
@@ -131,28 +118,11 @@ impl Row {
 
                         for widget in child {
                             let widget_type = widget.widget_type.parse::<BottomWidgetType>()?;
-                            *iter_id += 1;
-
-                            if let Some(default_widget_type_val) = default_widget_type {
-                                if *default_widget_type_val == widget_type
-                                    && *default_widget_count > 0
-                                {
-                                    *default_widget_count -= 1;
-                                    if *default_widget_count == 0 {
-                                        *default_widget_id = *iter_id;
-                                    }
-                                }
-                            } else {
-                                // Check default flag
-                                if let Some(default_widget_flag) = widget.default {
-                                    if default_widget_flag {
-                                        *default_widget_id = *iter_id;
-                                    }
-                                }
-                            }
 
                             match widget_type {
                                 BottomWidgetType::Cpu => {
+                                    *iter_id += 1;
+                                    let _cpu_id = *iter_id;
                                     let col_row_height_ratio = widget.ratio.unwrap_or(1);
                                     total_col_row_ratio += col_row_height_ratio;
 
@@ -162,10 +132,11 @@ impl Row {
                                     );
                                 }
                                 BottomWidgetType::Proc => {
+                                    *iter_id += 1;
+                                    let proc_id = *iter_id;
                                     let col_row_height_ratio = widget.ratio.unwrap_or(1) + 1;
                                     total_col_row_ratio += col_row_height_ratio;
 
-                                    let proc_id = *iter_id;
                                     let proc_search_id = *iter_id + 1;
                                     *iter_id += 2;
                                     col_row_children.push(
@@ -182,13 +153,15 @@ impl Row {
                                     );
                                 }
                                 _ => {
+                                    *iter_id += 1;
+                                    let widget_id = *iter_id;
                                     let col_row_height_ratio = widget.ratio.unwrap_or(1);
                                     total_col_row_ratio += col_row_height_ratio;
 
                                     col_row_children.push(
                                         BottomColRow::new(vec![BottomWidget::new(
                                             widget_type,
-                                            *iter_id,
+                                            widget_id,
                                         )])
                                         .ratio(col_row_height_ratio),
                                     )
@@ -267,13 +240,11 @@ mod test {
     "#;
 
     fn test_create_layout(
-        rows: &[Row], default_widget_id: u64, default_widget_type: Option<BottomWidgetType>,
-        default_widget_count: u64, left_legend: bool,
+        rows: &[Row], _default_widget_id: u64, _default_widget_type: Option<BottomWidgetType>,
+        _default_widget_count: u64, left_legend: bool,
     ) -> BottomLayout {
         let mut iter_id = 0; // A lazy way of forcing unique IDs *shrugs*
         let mut total_height_ratio = 0;
-        let mut default_widget_count = default_widget_count;
-        let mut default_widget_id = default_widget_id;
 
         let mut ret_bottom_layout = BottomLayout {
             rows: rows
@@ -282,9 +253,6 @@ mod test {
                     row.convert_row_to_bottom_row(
                         &mut iter_id,
                         &mut total_height_ratio,
-                        &mut default_widget_id,
-                        &default_widget_type,
-                        &mut default_widget_count,
                         left_legend,
                     )
                 })
@@ -458,89 +426,6 @@ mod test {
             ret_bottom_layout.rows[0].children[0].children[0].children[1].up_neighbour,
             None
         );
-    }
-
-    #[test]
-    /// Tests explicit default widget.
-    fn test_default_widget_in_layout() {
-        let proc_layout = r#"
-    [[row]]
-        [[row.child]]
-            type="proc"
-    [[row]]
-        [[row.child]]
-            type="proc"
-        [[row.child]]
-            type="proc"
-    [[row]]
-        [[row.child]]
-            type="proc"
-            default=true
-        [[row.child]]
-            type="proc"
-    "#;
-
-        let rows = from_str::<Config>(proc_layout).unwrap().row.unwrap();
-        let mut iter_id = 0; // A lazy way of forcing unique IDs *shrugs*
-        let mut total_height_ratio = 0;
-        let mut default_widget_count = 1;
-        let mut default_widget_id = DEFAULT_WIDGET_ID;
-        let default_widget_type = None;
-        let cpu_left_legend = false;
-
-        let mut ret_bottom_layout = BottomLayout {
-            rows: rows
-                .iter()
-                .map(|row| {
-                    row.convert_row_to_bottom_row(
-                        &mut iter_id,
-                        &mut total_height_ratio,
-                        &mut default_widget_id,
-                        &default_widget_type,
-                        &mut default_widget_count,
-                        cpu_left_legend,
-                    )
-                })
-                .collect::<OptionResult<Vec<_>>>()
-                .unwrap(),
-            total_row_height_ratio: total_height_ratio,
-        };
-        ret_bottom_layout.get_movement_mappings();
-
-        assert_eq!(default_widget_id, 10);
-    }
-
-    #[test]
-    /// Tests default widget by setting type and count.
-    fn test_default_widget_by_option() {
-        let rows = from_str::<Config>(PROC_LAYOUT).unwrap().row.unwrap();
-        let mut iter_id = 0; // A lazy way of forcing unique IDs *shrugs*
-        let mut total_height_ratio = 0;
-        let mut default_widget_count = 3;
-        let mut default_widget_id = DEFAULT_WIDGET_ID;
-        let default_widget_type = Some(BottomWidgetType::Proc);
-        let cpu_left_legend = false;
-
-        let mut ret_bottom_layout = BottomLayout {
-            rows: rows
-                .iter()
-                .map(|row| {
-                    row.convert_row_to_bottom_row(
-                        &mut iter_id,
-                        &mut total_height_ratio,
-                        &mut default_widget_id,
-                        &default_widget_type,
-                        &mut default_widget_count,
-                        cpu_left_legend,
-                    )
-                })
-                .collect::<OptionResult<Vec<_>>>()
-                .unwrap(),
-            total_row_height_ratio: total_height_ratio,
-        };
-        ret_bottom_layout.get_movement_mappings();
-
-        assert_eq!(default_widget_id, 7);
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::{
     },
     collection::processes::{Pid, ProcessHarvest},
     options::config::style::Styles,
+    utils::int_hash::IntHashMap,
     widgets::query::QueryOptions,
 };
 
@@ -227,23 +228,11 @@ pub struct ProcWidgetState {
     /// The default sort order.
     default_sort_order: SortOrder,
 
-    /// Saved state before searching, used for restoring when search is cleared.
-    pre_search_state: Option<PreSearchState>,
-
     pub is_sort_open: bool,
     pub force_rerender: bool,
     pub force_update_data: bool,
     #[cfg(target_os = "linux")]
     pub hide_k_threads: bool,
-}
-
-/// State saved before searching, to be restored when search is cleared.
-#[derive(Clone, Copy, Debug)]
-struct PreSearchState {
-    sort_index: usize,
-    sort_order: SortOrder,
-    current_index: usize,
-    display_start_index: usize,
 }
 
 impl ProcWidgetState {
@@ -465,7 +454,6 @@ impl ProcWidgetState {
             force_update_data: false,
             default_sort_index,
             default_sort_order,
-            pre_search_state: None,
             #[cfg(target_os = "linux")]
             hide_k_threads: config.hide_k_threads,
         };
@@ -537,28 +525,122 @@ impl ProcWidgetState {
             ..
         } = &stored_data.process_data;
 
-        // Use pure function to filter the tree
-        let search_check = |process: &ProcessHarvest| {
-            search_query
-                .as_ref()
-                .map(|q| q.check(process, is_using_command))
-                .unwrap_or(true)
-        };
-        let user_is_collapsed = |pid| collapsed.is_collapsed(pid);
-        let filter_result = filter_tree(
-            process_harvest,
-            process_parent_mapping,
-            search_check,
-            user_is_collapsed,
-            #[cfg(target_os = "linux")]
-            self.hide_k_threads,
-        );
+        // Only keep a set of the kept PIDs.
+        let kept_pids = stored_data
+            .process_data
+            .process_harvest
+            .iter()
+            .filter_map(|(pid, process)| {
+                if search_query
+                    .as_ref()
+                    .map(|q| q.check(process, is_using_command))
+                    .unwrap_or(true)
+                {
+                    #[cfg(target_os = "linux")]
+                    if self.hide_k_threads && process.process_type.is_kernel() {
+                        return None;
+                    }
 
-        let TreeFilterResult {
-            kept_pids,
-            filtered_tree,
-            ..
-        } = &filter_result;
+                    Some(*pid)
+                } else {
+                    None
+                }
+            })
+            .collect::<HashSet<_>>();
+
+        #[inline]
+        fn is_ancestor_shown(
+            current_process: &ProcessHarvest, kept_pids: &HashSet<Pid>,
+            process_harvest: &BTreeMap<Pid, ProcessHarvest>,
+        ) -> bool {
+            if let Some(ppid) = current_process.parent_pid {
+                if kept_pids.contains(&ppid) {
+                    true
+                } else if let Some(parent) = process_harvest.get(&ppid) {
+                    is_ancestor_shown(parent, kept_pids, process_harvest)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+
+        // A process is shown under the filtered tree if at least one of these
+        // conditions hold:
+        // - The process itself matches.
+        // - The process contains some descendant that matches.
+        // - The process's parent (and only parent, not any ancestor) matches.
+        let filtered_tree = {
+            let mut filtered_tree: IntHashMap<Pid, Vec<Pid>> = IntHashMap::default();
+
+            // We do a simple DFS traversal to build our filtered parent-to-tree mappings.
+            let mut visited_pids: IntHashMap<Pid, bool> = IntHashMap::default();
+            let mut stack = orphan_pids
+                .iter()
+                .filter_map(|process| process_harvest.get(process))
+                .collect_vec();
+
+            while let Some(process) = stack.last() {
+                let is_process_matching = kept_pids.contains(&process.pid);
+
+                if let Some(children_pids) = process_parent_mapping.get(&process.pid) {
+                    if children_pids
+                        .iter()
+                        .all(|pid| visited_pids.contains_key(pid))
+                    {
+                        let shown_children = children_pids
+                            .iter()
+                            .filter(|pid| visited_pids.get(*pid).copied().unwrap_or(false))
+                            .collect_vec();
+
+                        // Show the entry if it is:
+                        // - Matches the filter.
+                        // - Has at least one child (doesn't have to be direct) that matches the
+                        //   filter.
+                        // - Is the child of a shown process.
+                        let is_shown = is_process_matching
+                            || !shown_children.is_empty()
+                            || is_ancestor_shown(process, &kept_pids, process_harvest);
+                        visited_pids.insert(process.pid, is_shown);
+
+                        if is_shown {
+                            filtered_tree.insert(
+                                process.pid,
+                                shown_children
+                                    .into_iter()
+                                    .filter_map(|pid| {
+                                        process_harvest.get(pid).map(|process| process.pid)
+                                    })
+                                    .collect_vec(),
+                            );
+                        }
+
+                        stack.pop();
+                    } else {
+                        children_pids
+                            .iter()
+                            .filter_map(|process| process_harvest.get(process))
+                            .rev()
+                            .for_each(|process| {
+                                stack.push(process);
+                            });
+                    }
+                } else {
+                    let is_shown = is_process_matching
+                        || is_ancestor_shown(process, &kept_pids, process_harvest);
+
+                    if is_shown {
+                        filtered_tree.insert(process.pid, vec![]);
+                    }
+
+                    visited_pids.insert(process.pid, is_shown);
+                    stack.pop();
+                }
+            }
+
+            filtered_tree
+        };
 
         let mut data = vec![];
         let mut prefixes = vec![];
@@ -593,12 +675,7 @@ impl ProcWidgetState {
             let disabled = !kept_pids.contains(&process.pid);
             let is_last = *siblings_left == 0;
 
-            // Use the filter result to determine effective collapse state.
-            // This encapsulates the logic of when to show expanded for matching paths.
-            let is_collapsed =
-                filter_result.is_effectively_collapsed(process.pid, |p| collapsed.is_collapsed(p));
-
-            if is_collapsed {
+            if collapsed.is_collapsed(process.pid) {
                 let mut summed_process = process.clone();
                 let mut has_children = false;
 
@@ -1018,16 +1095,6 @@ impl ProcWidgetState {
             .input_field_state
             .current_query();
 
-        // Save state before starting a new search
-        if !current_query.is_empty() && self.pre_search_state.is_none() {
-            self.pre_search_state = Some(PreSearchState {
-                sort_index: self.table.sort_index(),
-                sort_order: self.table.order(),
-                current_index: self.table.state.current_index,
-                display_start_index: self.table.state.display_start_index,
-            });
-        }
-
         if current_query.is_empty() {
             self.proc_search.search_state.is_invalid_search = false;
             self.proc_search.search_state.error_message = None;
@@ -1052,18 +1119,6 @@ impl ProcWidgetState {
 
     pub fn clear_search(&mut self) {
         self.proc_search.search_state.reset();
-
-        // Restore pre-search state if it was saved
-        if let Some(state) = self.pre_search_state.take() {
-            self.table.set_sort_index(state.sort_index);
-            self.table.set_order(state.sort_order);
-            self.table.state.current_index = state.current_index;
-            self.table.state.display_start_index = state.display_start_index;
-        } else {
-            self.table.state.display_start_index = 0;
-            self.table.state.current_index = 0;
-        }
-
         self.force_data_update();
     }
 
@@ -1733,260 +1788,5 @@ mod test {
             .get_tree_data(&tree_collapsed, &tree_stored_data)
             .len();
         assert!(filtered_tree_results == 1);
-    }
-
-    /// Test that tree search filtering shows:
-    /// - Matching nodes
-    /// - All ancestors of matching nodes (to show the complete path)
-    /// - Sibling nodes only when the parent is expanded (sibling context)
-    #[test]
-    fn test_tree_search_filtering_with_expand_collapse() {
-        let init_columns = [
-            ProcWidgetColumn::PidOrCount,
-            ProcWidgetColumn::ProcNameOrCommand,
-            ProcWidgetColumn::Cpu,
-        ];
-        let mut state = init_default_state(&init_columns);
-        let mut tree_collapsed = TreeCollapsed::new(false);
-        state.mode = ProcWidgetMode::Tree(tree_collapsed.clone());
-
-        // Build a tree:
-        // A (pid 1, name "parent")
-        // ├─ B (pid 2, name "child1")
-        // │  └─ C (pid 3, name "target")  <-- this matches the search
-        // └─ D (pid 4, name "child2")      <-- sibling of B
-
-        let proc_a = ProcessHarvest {
-            pid: 1,
-            parent_pid: None,
-            name: "parent".to_string(),
-            command: "parent".to_string(),
-            ..Default::default()
-        };
-        let proc_b = ProcessHarvest {
-            pid: 2,
-            parent_pid: Some(1),
-            name: "child1".to_string(),
-            command: "child1".to_string(),
-            ..Default::default()
-        };
-        let proc_c = ProcessHarvest {
-            pid: 3,
-            parent_pid: Some(2),
-            name: "target".to_string(),
-            command: "target".to_string(),
-            ..Default::default()
-        };
-        let proc_d = ProcessHarvest {
-            pid: 4,
-            parent_pid: Some(1),
-            name: "child2".to_string(),
-            command: "child2".to_string(),
-            ..Default::default()
-        };
-
-        let mut tree_proc_data = ProcessData::default();
-        tree_proc_data.process_harvest.insert(1, proc_a.clone());
-        tree_proc_data.process_harvest.insert(2, proc_b.clone());
-        tree_proc_data.process_harvest.insert(3, proc_c.clone());
-        tree_proc_data.process_harvest.insert(4, proc_d.clone());
-        tree_proc_data.orphan_pids = vec![1];
-        tree_proc_data.process_parent_mapping.insert(1, vec![2, 4]);
-        tree_proc_data.process_parent_mapping.insert(2, vec![3]);
-
-        let tree_stored_data = StoredData {
-            process_data: tree_proc_data,
-            ..Default::default()
-        };
-
-        // First test: no search filter - all 4 processes should be shown
-        let all_results = state.get_tree_data(&tree_collapsed, &tree_stored_data);
-        assert_eq!(all_results.len(), 4, "All processes should be shown without filter");
-
-        // Now set up a search query that matches only "target" (pid 3)
-        state.proc_search.search_state.input_field_state.insert_string("target".to_string());
-        state.update_query();
-
-        // Test 1: Parent A is expanded, so sibling D should be shown
-        // - A (pid 1): shown (ancestor of matching node)
-        // - B (pid 2): shown (ancestor of matching node)
-        // - C (pid 3): shown (matching node)
-        // - D (pid 4): shown (parent A is expanded, sibling context)
-        let filtered_expanded = state.get_tree_data(&tree_collapsed, &tree_stored_data);
-        let expanded_pids: Vec<Pid> = filtered_expanded.iter().map(|p| p.pid).collect();
-        assert!(expanded_pids.contains(&1), "Ancestor A should be shown");
-        assert!(expanded_pids.contains(&2), "Ancestor B should be shown");
-        assert!(expanded_pids.contains(&3), "Matching node C should be shown");
-        assert!(expanded_pids.contains(&4), "Sibling D should be shown when parent A is expanded");
-        assert_eq!(filtered_expanded.len(), 4);
-
-        // Test 2: Collapse parent A, sibling D should NOT be shown
-        // - A (pid 1): shown (ancestor of matching node)
-        // - B (pid 2): shown (ancestor of matching node, child of A which is collapsed but B is required)
-        // - C (pid 3): shown (matching node)
-        // - D (pid 4): NOT shown (parent A is collapsed, and D is not required)
-        tree_collapsed.collapse(1);
-        let filtered_collapsed = state.get_tree_data(&tree_collapsed, &tree_stored_data);
-        let collapsed_pids: Vec<Pid> = filtered_collapsed.iter().map(|p| p.pid).collect();
-        assert!(collapsed_pids.contains(&1), "Ancestor A should still be shown");
-        assert!(collapsed_pids.contains(&2), "Ancestor B should still be shown (required path)");
-        assert!(collapsed_pids.contains(&3), "Matching node C should still be shown");
-        assert!(!collapsed_pids.contains(&4), "Sibling D should NOT be shown when parent A is collapsed");
-        assert_eq!(filtered_collapsed.len(), 3);
-    }
-
-    /// Test that clearing search restores the previous sort and selection state
-    #[test]
-    fn test_clear_search_restores_state() {
-        let init_columns = [
-            ProcWidgetColumn::PidOrCount,
-            ProcWidgetColumn::ProcNameOrCommand,
-            ProcWidgetColumn::Cpu,
-            ProcWidgetColumn::Mem,
-        ];
-        let mut state = init_default_state(&init_columns);
-
-        // Set up initial state: sort by Mem, select row 10
-        state.table.set_sort_index(3); // Mem column
-        state.table.set_order(SortOrder::Ascending);
-        state.table.state.current_index = 10;
-        state.table.state.display_start_index = 5;
-
-        // Verify initial state
-        assert_eq!(state.table.sort_index(), 3);
-        assert_eq!(state.table.order(), SortOrder::Ascending);
-        assert_eq!(state.table.state.current_index, 10);
-        assert_eq!(state.table.state.display_start_index, 5);
-
-        // Start a search - should save the pre-search state
-        state.proc_search.search_state.input_field_state.insert_string("test".to_string());
-        state.update_query();
-
-        // Search resets scroll position
-        assert_eq!(state.table.state.current_index, 0);
-        assert_eq!(state.table.state.display_start_index, 0);
-        assert!(state.pre_search_state.is_some());
-
-        // Change state during search
-        state.table.set_sort_index(2); // Sort by CPU
-        state.table.set_order(SortOrder::Descending);
-        state.table.state.current_index = 3;
-        state.table.state.display_start_index = 1;
-
-        // Clear search - should restore pre-search state
-        state.clear_search();
-
-        assert_eq!(state.table.sort_index(), 3, "Sort index should be restored");
-        assert_eq!(state.table.order(), SortOrder::Ascending, "Sort order should be restored");
-        assert_eq!(state.table.state.current_index, 10, "Current index should be restored");
-        assert_eq!(state.table.state.display_start_index, 5, "Display start index should be restored");
-        assert!(state.pre_search_state.is_none(), "Pre-search state should be cleared after restore");
-    }
-
-    /// Test that clear_search without pre-search state resets to defaults
-    #[test]
-    fn test_clear_search_without_saved_state() {
-        let init_columns = [
-            ProcWidgetColumn::PidOrCount,
-            ProcWidgetColumn::ProcNameOrCommand,
-            ProcWidgetColumn::Cpu,
-        ];
-        let mut state = init_default_state(&init_columns);
-
-        // Set some state
-        state.table.state.current_index = 10;
-        state.table.state.display_start_index = 5;
-
-        // Clear search without having done a search first
-        state.clear_search();
-
-        // Should reset to defaults
-        assert_eq!(state.table.state.current_index, 0);
-        assert_eq!(state.table.state.display_start_index, 0);
-    }
-
-    /// Test deep nesting with search filtering - required path is always shown
-    #[test]
-    fn test_tree_search_deep_nesting_required_path() {
-        let init_columns = [
-            ProcWidgetColumn::PidOrCount,
-            ProcWidgetColumn::ProcNameOrCommand,
-        ];
-        let mut state = init_default_state(&init_columns);
-        let tree_collapsed = TreeCollapsed::new(false);
-        state.mode = ProcWidgetMode::Tree(tree_collapsed.clone());
-
-        // Build a deep tree:
-        // A (1) -> B (2) -> C (3) -> D (4) -> E (5, "target")
-        // Each level has a sibling that doesn't lead to the target
-        let mut processes = Vec::new();
-        let names = ["level0", "level1", "level2", "level3", "target"];
-
-        for i in 0..5 {
-            processes.push(ProcessHarvest {
-                pid: (i + 1) as Pid,
-                parent_pid: if i == 0 { None } else { Some(i as Pid) },
-                name: names[i].to_string(),
-                command: names[i].to_string(),
-                ..Default::default()
-            });
-            // Add a sibling at each level (except the deepest)
-            if i < 4 {
-                let sibling_pid = 100 + i as Pid;
-                processes.push(ProcessHarvest {
-                    pid: sibling_pid,
-                    parent_pid: if i == 0 { None } else { Some(i as Pid) },
-                    name: format!("sibling{}", i),
-                    command: format!("sibling{}", i),
-                    ..Default::default()
-                });
-            }
-        }
-
-        let mut tree_proc_data = ProcessData::default();
-        for proc in &processes {
-            tree_proc_data.process_harvest.insert(proc.pid, proc.clone());
-        }
-        tree_proc_data.orphan_pids = vec![1, 100];
-        tree_proc_data.process_parent_mapping.insert(1, vec![2, 101]);
-        tree_proc_data.process_parent_mapping.insert(2, vec![3, 102]);
-        tree_proc_data.process_parent_mapping.insert(3, vec![4, 103]);
-        tree_proc_data.process_parent_mapping.insert(4, vec![5]);
-
-        let tree_stored_data = StoredData {
-            process_data: tree_proc_data,
-            ..Default::default()
-        };
-
-        // Set up search for "target" (pid 5)
-        state.proc_search.search_state.input_field_state.insert_string("target".to_string());
-        state.update_query();
-
-        let filtered_results = state.get_tree_data(&tree_collapsed, &tree_stored_data);
-        let filtered_pids: Vec<Pid> = filtered_results.iter().map(|p| p.pid).collect();
-
-        // The main path (1, 2, 3, 4, 5) should all be shown (required path)
-        for pid in [1, 2, 3, 4, 5].iter() {
-            assert!(
-                filtered_pids.contains(pid),
-                "PID {} should be shown (on the required path to target)",
-                pid
-            );
-        }
-
-        // Siblings 101, 102, 103 should be shown (their parents are on the path and expanded)
-        for pid in [101, 102, 103].iter() {
-            assert!(
-                filtered_pids.contains(pid),
-                "Sibling PID {} should be shown (parent is shown and expanded)",
-                pid
-            );
-        }
-
-        // Sibling 100 (sibling of root) should NOT be shown (not on required path)
-        assert!(
-            !filtered_pids.contains(&100),
-            "Root sibling 100 should NOT be shown (not on required path)"
-        );
     }
 }

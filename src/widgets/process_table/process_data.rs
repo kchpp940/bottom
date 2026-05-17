@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
     cmp::{Ordering, max},
-    collections::{BTreeMap, HashSet},
     fmt::Display,
     num::NonZeroU16,
     sync::Arc,
@@ -21,7 +20,7 @@ use crate::{
     },
     collection::processes::{Pid, ProcessHarvest},
     dec_bytes_per_second_string,
-    utils::{data_units::{GIBI_LIMIT, GIGA_LIMIT, get_binary_bytes, get_decimal_bytes}, int_hash::IntHashMap},
+    utils::data_units::{GIBI_LIMIT, GIGA_LIMIT, get_binary_bytes, get_decimal_bytes},
 };
 
 #[derive(Clone, Debug)]
@@ -421,195 +420,6 @@ impl DataToCell<ProcColumn> for ProcWidgetData {
         }
 
         widths
-    }
-}
-
-/// Result of tree filtering, contains only what's needed for rendering.
-#[derive(Debug)]
-pub struct TreeFilterResult {
-    /// The filtered tree structure: parent PID -> list of child PIDs.
-    pub filtered_tree: IntHashMap<Pid, Vec<Pid>>,
-    /// Set of PIDs that match the search query directly (not disabled).
-    pub kept_pids: HashSet<Pid>,
-    /// Set of PIDs that should be shown in the tree.
-    pub shown_pids: HashSet<Pid>,
-    /// Set of PIDs that should be treated as expanded regardless of user collapse state.
-    /// This is for nodes on the path to a matching descendant.
-    pub force_expand_pids: HashSet<Pid>,
-}
-
-impl TreeFilterResult {
-    /// Check if a node should be treated as collapsed, considering both user state
-    /// and whether the node is on the path to a matching descendant.
-    pub fn is_effectively_collapsed(&self, pid: Pid, user_collapsed: impl Fn(Pid) -> bool) -> bool {
-        user_collapsed(pid) && !self.force_expand_pids.contains(&pid)
-    }
-}
-
-/// Calculate the set of PIDs that match the search query.
-fn calculate_kept_pids(
-    process_harvest: &BTreeMap<Pid, ProcessHarvest>,
-    search_check: impl Fn(&ProcessHarvest) -> bool,
-    #[cfg(target_os = "linux")] hide_k_threads: bool,
-) -> HashSet<Pid> {
-    process_harvest
-        .iter()
-        .filter_map(|(pid, process)| {
-            if search_check(process) {
-                #[cfg(target_os = "linux")]
-                if hide_k_threads && process.process_type.is_kernel() {
-                    return None;
-                }
-                Some(*pid)
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Calculate the set of required PIDs: matching nodes + all their ancestors.
-pub fn calculate_required_pids(
-    kept_pids: &HashSet<Pid>,
-    process_harvest: &BTreeMap<Pid, ProcessHarvest>,
-) -> HashSet<Pid> {
-    let mut required = HashSet::default();
-    for pid in kept_pids {
-        required.insert(*pid);
-        let mut current_pid = *pid;
-        while let Some(process) = process_harvest.get(&current_pid) {
-            if let Some(parent_pid) = process.parent_pid {
-                if process_harvest.contains_key(&parent_pid) {
-                    required.insert(parent_pid);
-                    current_pid = parent_pid;
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-    required
-}
-
-/// Calculate which nodes have required descendants (including themselves).
-/// These nodes should be shown expanded even if marked as collapsed.
-fn calculate_has_required_descendant(
-    required_pids: &HashSet<Pid>,
-    process_harvest: &BTreeMap<Pid, ProcessHarvest>,
-) -> HashSet<Pid> {
-    let mut result = HashSet::default();
-    for pid in required_pids {
-        result.insert(*pid);
-        let mut current_pid = *pid;
-        while let Some(process) = process_harvest.get(&current_pid) {
-            if let Some(parent_pid) = process.parent_pid {
-                if process_harvest.contains_key(&parent_pid) {
-                    result.insert(parent_pid);
-                    current_pid = parent_pid;
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-    result
-}
-
-/// Build the filtered tree structure.
-/// Phase 1: Build the tree for required_pids (matching nodes + ancestors).
-/// Phase 2: Expand to include children of shown, non-collapsed nodes (sibling context).
-fn build_filtered_tree(
-    required_pids: &HashSet<Pid>,
-    process_harvest: &BTreeMap<Pid, ProcessHarvest>,
-    process_parent_mapping: &IntHashMap<Pid, Vec<Pid>>,
-    is_collapsed: impl Fn(Pid) -> bool,
-) -> (IntHashMap<Pid, Vec<Pid>>, HashSet<Pid>) {
-    let mut filtered_tree: IntHashMap<Pid, Vec<Pid>> = IntHashMap::default();
-    let mut shown_pids: HashSet<Pid> = HashSet::default();
-
-    // Phase 1: Add all required nodes and build the required path structure
-    for pid in required_pids {
-        shown_pids.insert(*pid);
-        filtered_tree.entry(*pid).or_insert_with(Vec::new);
-    }
-
-    // Build parent-child relationships for required nodes
-    for pid in required_pids {
-        if let Some(process) = process_harvest.get(pid) {
-            if let Some(parent_pid) = process.parent_pid {
-                if required_pids.contains(&parent_pid) {
-                    if let Some(children) = filtered_tree.get_mut(&parent_pid) {
-                        if !children.contains(pid) {
-                            children.push(*pid);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Phase 2: Expand to include children of shown, non-collapsed nodes
-    let mut stack: Vec<Pid> = shown_pids.iter().copied().collect();
-    while let Some(pid) = stack.pop() {
-        if !is_collapsed(pid) {
-            if let Some(children_pids) = process_parent_mapping.get(&pid) {
-                for child_pid in children_pids {
-                    if shown_pids.insert(*child_pid) {
-                        filtered_tree.entry(*child_pid).or_insert_with(Vec::new);
-                        if let Some(children) = filtered_tree.get_mut(&pid) {
-                            if !children.contains(child_pid) {
-                                children.push(*child_pid);
-                            }
-                        }
-                        stack.push(*child_pid);
-                    } else {
-                        if let Some(children) = filtered_tree.get_mut(&pid) {
-                            if !children.contains(child_pid) {
-                                children.push(*child_pid);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    (filtered_tree, shown_pids)
-}
-
-/// Complete tree filtering function.
-/// Returns all information needed to render the filtered tree.
-pub fn filter_tree(
-    process_harvest: &BTreeMap<Pid, ProcessHarvest>,
-    process_parent_mapping: &IntHashMap<Pid, Vec<Pid>>,
-    search_check: impl Fn(&ProcessHarvest) -> bool,
-    is_collapsed: impl Fn(Pid) -> bool,
-    #[cfg(target_os = "linux")] hide_k_threads: bool,
-) -> TreeFilterResult {
-    let kept_pids = calculate_kept_pids(
-        process_harvest,
-        search_check,
-        #[cfg(target_os = "linux")]
-        hide_k_threads,
-    );
-    let required_pids = calculate_required_pids(&kept_pids, process_harvest);
-    let force_expand_pids = calculate_has_required_descendant(&required_pids, process_harvest);
-    let (filtered_tree, shown_pids) = build_filtered_tree(
-        &required_pids,
-        process_harvest,
-        process_parent_mapping,
-        is_collapsed,
-    );
-
-    TreeFilterResult {
-        filtered_tree,
-        kept_pids,
-        shown_pids,
-        force_expand_pids,
     }
 }
 

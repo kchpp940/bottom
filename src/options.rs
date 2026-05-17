@@ -28,7 +28,7 @@ use starship_battery::Manager;
 
 use self::{
     args::BottomArgs,
-    config::{IgnoreList, StringOrNum, layout::Row},
+    config::{IgnoreList, StringOrNum, layout::{Row, RowChildren}},
 };
 use crate::{
     app::{filter::Filter, layout_manager::*, *},
@@ -265,7 +265,7 @@ pub(crate) fn init_app(args: BottomArgs, config: Config) -> Result<(App, BottomL
 
     let styling = Styles::new(args, config)?;
 
-    let (widget_layout, default_widget_id, default_widget_type_option) =
+    let (widget_layout, default_widget_id, _default_widget_type_option, _config_rows) =
         get_widget_layout(args, config)
             .context("Found an issue while trying to build the widget layout.")?;
 
@@ -365,9 +365,8 @@ pub(crate) fn init_app(args: BottomArgs, config: Config) -> Result<(App, BottomL
         None
     };
 
-    let mut initial_widget_id: u64 = default_widget_id;
-    let mut initial_widget_type = Proc;
-    let is_custom_layout = config.row.is_some();
+    let initial_widget_id: u64 = default_widget_id;
+    let _is_custom_layout = config.row.is_some();
     let mut used_widget_set = FxHashSet::default();
 
     let network_unit_type = get_network_unit_type(args, config);
@@ -506,36 +505,6 @@ pub(crate) fn init_app(args: BottomArgs, config: Config) -> Result<(App, BottomL
             for col_row in &col.children {
                 for widget in &col_row.children {
                     widget_map.insert(widget.widget_id, widget.clone());
-                    if let Some(default_widget_type) = &default_widget_type_option {
-                        if !is_custom_layout || use_basic_mode {
-                            match widget.widget_type {
-                                BasicCpu => {
-                                    if let Cpu = *default_widget_type {
-                                        initial_widget_id = widget.widget_id;
-                                        initial_widget_type = Cpu;
-                                    }
-                                }
-                                BasicMem => {
-                                    if let Mem = *default_widget_type {
-                                        initial_widget_id = widget.widget_id;
-                                        initial_widget_type = Cpu;
-                                    }
-                                }
-                                BasicNet => {
-                                    if let Net = *default_widget_type {
-                                        initial_widget_id = widget.widget_id;
-                                        initial_widget_type = Cpu;
-                                    }
-                                }
-                                _ => {
-                                    if *default_widget_type == widget.widget_type {
-                                        initial_widget_id = widget.widget_id;
-                                        initial_widget_type = widget.widget_type.clone();
-                                    }
-                                }
-                            }
-                        }
-                    }
 
                     used_widget_set.insert(widget.widget_type.clone());
 
@@ -624,6 +593,12 @@ pub(crate) fn init_app(args: BottomArgs, config: Config) -> Result<(App, BottomL
     }
 
     let basic_table_widget_state = if use_basic_mode {
+        // Determine initial_widget_type from the widget_map
+        let initial_widget_type = widget_map
+            .get(&initial_widget_id)
+            .map(|w| w.widget_type.clone())
+            .unwrap_or(Proc);
+
         Some(match initial_widget_type {
             Proc | Disk | Temp => BasicTableWidgetState {
                 currently_displayed_widget_type: initial_widget_type,
@@ -731,7 +706,7 @@ pub(crate) fn init_app(args: BottomArgs, config: Config) -> Result<(App, BottomL
 
 fn get_widget_layout(
     args: &BottomArgs, config: &Config,
-) -> OptionResult<(BottomLayout, u64, Option<BottomWidgetType>)> {
+) -> OptionResult<(BottomLayout, u64, Option<BottomWidgetType>, Option<Vec<Row>>)> {
     let cpu_left_legend = enabled_option_with_deprecated!(
         args.cpu.cpu_left_legend,
         config,
@@ -739,20 +714,21 @@ fn get_widget_layout(
         flags.cpu_left_legend,
     );
 
-    let (default_widget_type, mut default_widget_count) =
+    let (default_widget_type, default_widget_count) =
         get_default_widget_and_count(args, config)?;
-    let mut default_widget_id = 1;
 
-    let bottom_layout = if is_flag_enabled!(basic, args.general, config) {
-        default_widget_id = DEFAULT_WIDGET_ID;
+    let use_basic_mode = is_flag_enabled!(basic, args.general, config);
+    let use_battery = get_use_battery(args, config);
 
-        BottomLayout::init_basic_default(get_use_battery(args, config))
+    // Step 1: Build the layout (only responsible for generating stable IDs)
+    let (bottom_layout, config_rows) = if use_basic_mode {
+        (BottomLayout::init_basic_default(use_battery), None)
     } else {
         let ref_row: Vec<Row>; // Required to handle reference
         let rows = match &config.row {
             Some(r) => r,
             None => {
-                ref_row = toml_edit::de::from_str::<Config>(if get_use_battery(args, config) {
+                ref_row = toml_edit::de::from_str::<Config>(if use_battery {
                     DEFAULT_BATTERY_LAYOUT
                 } else {
                     DEFAULT_LAYOUT
@@ -763,19 +739,16 @@ fn get_widget_layout(
             }
         };
 
-        let mut iter_id = 0; // A lazy way of forcing unique IDs *shrugs*
+        let mut iter_id = 0;
         let mut total_height_ratio = 0;
 
-        let mut ret_bottom_layout = BottomLayout {
+        let ret_bottom_layout = BottomLayout {
             rows: rows
                 .iter()
                 .map(|row| {
                     row.convert_row_to_bottom_row(
                         &mut iter_id,
                         &mut total_height_ratio,
-                        &mut default_widget_id,
-                        &default_widget_type,
-                        &mut default_widget_count,
                         cpu_left_legend,
                     )
                     .map_err(|err| OptionError::config(err.to_string()))
@@ -784,18 +757,30 @@ fn get_widget_layout(
             total_row_height_ratio: total_height_ratio,
         };
 
-        // Confirm that we have at least ONE widget left - if not, error out!
-        if iter_id > 0 {
-            ret_bottom_layout.get_movement_mappings();
-            ret_bottom_layout
-        } else {
+        // Confirm that we have at least ONE widget
+        if iter_id == 0 {
             return Err(OptionError::config(
-                "have at least one widget under the '[[row]]' section.",
+                "have at least one widget under the '[[row]]' section.".to_string(),
             ));
         }
+
+        (ret_bottom_layout, Some(rows.to_vec()))
     };
 
-    Ok((bottom_layout, default_widget_id, default_widget_type))
+    // Step 2: Resolve default widget ID using the resolver
+    let default_widget_id = resolve_default_widget_id(
+        &bottom_layout,
+        config_rows.as_deref(),
+        &default_widget_type,
+        default_widget_count,
+        use_basic_mode,
+    )?;
+
+    // Step 3: Build movement mappings
+    let mut bottom_layout = bottom_layout;
+    bottom_layout.get_movement_mappings();
+
+    Ok((bottom_layout, default_widget_id, default_widget_type, config_rows))
 }
 
 #[inline]
@@ -1023,6 +1008,11 @@ fn get_default_widget_and_count(
             let widget_count = widget_count.try_into().map_err(|_| OptionError::other(
                 "set your widget count to be at most 18446744073709551615.".to_string()
             ))?;
+            if widget_count == 0 {
+                return Err(OptionError::other(
+                    "'default_widget_count' must be at least 1.".to_string(),
+                ));
+            }
             Ok((Some(widget_type), widget_count))
         }
         (Some(widget_type), None) => Ok((Some(widget_type), 1)),
@@ -1031,6 +1021,149 @@ fn get_default_widget_and_count(
         )),
         (None, None) => Ok((None, 1))
     }
+}
+
+/// Resolves the default widget ID from the layout and configuration.
+///
+/// Priority (highest to lowest):
+/// 1. Widgets explicitly marked with `default=true` in the configuration
+/// 2. Widgets matching `default_widget_type` and `default_widget_count`
+/// 3. First non-empty widget in the layout
+fn resolve_default_widget_id(
+    layout: &BottomLayout, config_rows: Option<&[Row]>,
+    default_widget_type: &Option<BottomWidgetType>, default_widget_count: u64,
+    use_basic_mode: bool,
+) -> OptionResult<u64> {
+    // Priority 1: Explicitly marked default widgets
+    if let Some(id) = find_explicit_default_widget(config_rows) {
+        return id;
+    }
+
+    // Priority 2: Widgets matching default_widget_type and count
+    if let Some(target_type) = default_widget_type {
+        return find_widget_by_type_and_count(
+            layout,
+            target_type,
+            default_widget_count,
+            use_basic_mode,
+        );
+    }
+
+    // Priority 3: First non-empty widget (fallback)
+    find_first_non_empty_widget(layout)
+        .ok_or_else(|| OptionError::config(
+            "have at least one widget under the '[[row]]' section.".to_string(),
+        ))
+}
+
+/// Finds a widget explicitly marked with `default=true` in the configuration.
+fn find_explicit_default_widget(config_rows: Option<&[Row]>) -> Option<OptionResult<u64>> {
+    let rows = config_rows?;
+    let mut iter_id = 0;
+
+    for row in rows {
+        let children = row.child.as_ref()?;
+        for child in children {
+            match child {
+                RowChildren::Widget(widget) => {
+                    iter_id += 1;
+                    if widget.default == Some(true) {
+                        return Some(Ok(iter_id));
+                    }
+                    // Account for expanded widget IDs
+                    if let Ok(widget_type) = widget.widget_type.parse::<BottomWidgetType>() {
+                        match widget_type {
+                            BottomWidgetType::Cpu => iter_id += 1,
+                            BottomWidgetType::Proc => iter_id += 2,
+                            _ => {}
+                        }
+                    }
+                }
+                RowChildren::Col { child, .. } => {
+                    for widget in child {
+                        iter_id += 1;
+                        if widget.default == Some(true) {
+                            return Some(Ok(iter_id));
+                        }
+                        if let Ok(widget_type) = widget.widget_type.parse::<BottomWidgetType>() {
+                            match widget_type {
+                                BottomWidgetType::Cpu => iter_id += 1,
+                                BottomWidgetType::Proc => iter_id += 2,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Finds a widget by type and count, with support for basic mode type mapping.
+fn find_widget_by_type_and_count(
+    layout: &BottomLayout, target_type: &BottomWidgetType, count: u64,
+    use_basic_mode: bool,
+) -> OptionResult<u64> {
+    let mut remaining = count;
+    let mut found = 0;
+
+    for row in &layout.rows {
+        for col in &row.children {
+            for col_row in &col.children {
+                for widget in &col_row.children {
+                    if matches_widget_type(&widget.widget_type, target_type, use_basic_mode) {
+                        found += 1;
+                        remaining -= 1;
+                        if remaining == 0 {
+                            return Ok(widget.widget_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(OptionError::config(format!(
+        "'default_widget_count' is too large: could only find {} matching widget(s) of type '{}', but count was set to {}.",
+        found,
+        target_type.get_pretty_name(),
+        count
+    )))
+}
+
+/// Checks if a widget type matches the target type, handling basic mode mapping.
+#[inline]
+fn matches_widget_type(
+    widget_type: &BottomWidgetType, target_type: &BottomWidgetType, use_basic_mode: bool,
+) -> bool {
+    if use_basic_mode {
+        match target_type {
+            BottomWidgetType::Cpu => *widget_type == BottomWidgetType::BasicCpu,
+            BottomWidgetType::Mem => *widget_type == BottomWidgetType::BasicMem,
+            BottomWidgetType::Net => *widget_type == BottomWidgetType::BasicNet,
+            _ => widget_type == target_type,
+        }
+    } else {
+        widget_type == target_type
+    }
+}
+
+/// Finds the first non-empty widget in the layout.
+fn find_first_non_empty_widget(layout: &BottomLayout) -> Option<u64> {
+    for row in &layout.rows {
+        for col in &row.children {
+            for col_row in &col.children {
+                for widget in &col_row.children {
+                    if widget.widget_type != BottomWidgetType::Empty {
+                        return Some(widget.widget_id);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(feature = "battery")]
