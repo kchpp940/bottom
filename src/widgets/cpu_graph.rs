@@ -138,10 +138,10 @@ impl CpuWidgetState {
         colours: &Styles,
     ) -> Self {
         let ts_config = TimeseriesConfig {
-            time_interval: config.time_interval.as_millis() as u64,
-            retention_ms: config.retention.as_millis() as u64,
+            time_interval: config.time_interval,
+            retention_ms: config.retention_ms,
             autohide_time: config.autohide_time,
-            default_time_value: config.default_time_value.as_millis() as u64,
+            default_time_value: config.default_time_value,
         };
         let columns = [
             Column::soft(CpuWidgetColumn::Cpu, Some(0.5)),

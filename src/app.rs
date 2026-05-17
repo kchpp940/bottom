@@ -3,7 +3,7 @@ pub mod filter;
 pub mod layout_manager;
 pub mod states;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use data::*;
 use filter::*;
@@ -38,7 +38,7 @@ pub enum AxisScaling {
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct AppConfigFields {
-    pub update_rate: Duration,
+    pub update_rate: u64,
     pub temperature_type: TemperatureType,
     pub use_dot: bool,
     pub cpu_left_legend: bool,
@@ -48,8 +48,8 @@ pub struct AppConfigFields {
     pub unnormalized_cpu: bool,
     pub get_process_threads: bool,
     pub use_basic_mode: bool,
-    pub default_time_value: Duration,
-    pub time_interval: Duration,
+    pub default_time_value: u64,
+    pub time_interval: u64,
     pub hide_time: bool,
     pub autohide_time: bool,
     pub use_old_network_legend: bool,
@@ -74,7 +74,7 @@ pub struct AppConfigFields {
     pub network_scale_type: AxisScaling,
     pub network_use_binary_prefix: bool,
     pub network_show_packets: bool,
-    pub retention: Duration,
+    pub retention_ms: u64,
     pub dedicated_average_row: bool,
     pub default_tree_collapse: bool,
     pub default_temp_sort_column: Option<TempWidgetColumn>,

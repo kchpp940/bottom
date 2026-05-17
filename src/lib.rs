@@ -287,7 +287,7 @@ fn create_collection_thread(
             }
 
             // Sleep while allowing for interruptions...
-            if cancellation_token.sleep_with_cancellation(update_sleep) {
+            if cancellation_token.sleep_with_cancellation(Duration::from_millis(update_sleep)) {
                 break;
             }
         }
@@ -349,7 +349,7 @@ pub fn start_bottom(enable_error_hook: &mut bool) -> anyhow::Result<()> {
     let _cleaning_thread = {
         let cancellation_token = cancellation_token.clone();
         let cleaning_sender = sender.clone();
-        let offset_wait = app.app_config_fields.retention + Duration::from_millis(60000);
+        let offset_wait = Duration::from_millis(app.app_config_fields.retention_ms + 60000);
         thread::spawn(move || {
             loop {
                 if cancellation_token.sleep_with_cancellation(offset_wait) {
@@ -473,7 +473,8 @@ pub fn start_bottom(enable_error_hook: &mut bool) -> anyhow::Result<()> {
                     }
                 }
                 BottomEvent::Clean => {
-                    app.data_store.clean_data(app.app_config_fields.retention);
+                    app.data_store
+                        .clean_data(Duration::from_millis(app.app_config_fields.retention_ms));
                 }
             }
         }
