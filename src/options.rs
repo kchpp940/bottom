@@ -269,9 +269,8 @@ pub(crate) fn init_app(args: BottomArgs, config: Config) -> Result<(App, BottomL
         get_widget_layout(args, config)
             .context("Found an issue while trying to build the widget layout.")?;
 
-    let retention_ms = get_retention(args, config)?;
+    let time_config = TimeConfig::parse(args, config)?;
     let autohide_time = is_flag_enabled!(autohide_time, args.general, config);
-    let default_time_value = get_default_time_value(args, config, retention_ms)?;
 
     let use_basic_mode = is_flag_enabled!(basic, args.general, config);
     let expanded = is_flag_enabled!(expanded, args.general, config);
@@ -402,7 +401,7 @@ pub(crate) fn init_app(args: BottomArgs, config: Config) -> Result<(App, BottomL
 
     // TODO: Can probably just reuse the options struct.
     let app_config_fields = AppConfigFields {
-        update_rate: get_update_rate(args, config)?,
+        update_rate: time_config.update_rate,
         temperature_type: get_temperature(args, config)
             .context("Update 'temperature_type' in your config file.")?,
         show_average_cpu: get_show_average_cpu(args, config),
@@ -428,8 +427,8 @@ pub(crate) fn init_app(args: BottomArgs, config: Config) -> Result<(App, BottomL
         ),
         get_process_threads: is_flag_enabled_in!(get_threads, args.process, config.processes),
         use_basic_mode,
-        default_time_value,
-        time_interval: get_time_interval(args, config, retention_ms)?,
+        default_time_value: time_config.default_time_value,
+        time_interval: time_config.time_interval,
         hide_time: is_flag_enabled!(hide_time, args.general, config),
         autohide_time,
         use_old_network_legend: is_flag_enabled!(use_old_network_legend, args.network, config),
@@ -455,7 +454,7 @@ pub(crate) fn init_app(args: BottomArgs, config: Config) -> Result<(App, BottomL
         network_unit_type,
         network_use_binary_prefix,
         network_show_packets,
-        retention_ms,
+        retention: time_config.retention,
         dedicated_average_row: enabled_option_with_deprecated!(
             false,
             config,
@@ -486,10 +485,10 @@ pub(crate) fn init_app(args: BottomArgs, config: Config) -> Result<(App, BottomL
     };
 
     let ts_config = TimeseriesConfig {
-        time_interval: app_config_fields.time_interval,
-        retention_ms: app_config_fields.retention_ms,
+        time_interval: app_config_fields.time_interval.as_millis() as u64,
+        retention_ms: app_config_fields.retention.as_millis() as u64,
         autohide_time: app_config_fields.autohide_time,
-        default_time_value: app_config_fields.default_time_value,
+        default_time_value: app_config_fields.default_time_value.as_millis() as u64,
     };
 
     let table_config = ProcTableConfig {
@@ -825,57 +824,56 @@ macro_rules! parse_ms_option {
     ($arg_expr:expr, $config_expr:expr, $default_value:expr, $setting:literal, $low:expr, $high:expr $(,)?) => {{
         use humantime::format_duration;
 
-        if let Some(to_parse) = $arg_expr {
-            let value = parse_arg_value!(try_parse_ms(to_parse), $setting)?;
-
-            if let Some(limit) = $low {
+        fn validate_value(
+            value: u64, setting: &str, low: Option<u64>, high: Option<u64>, is_arg: bool,
+        ) -> OptionResult<u64> {
+            if let Some(limit) = low {
                 if value < limit {
-                    return Err(OptionError::arg(format!(
-                        "'--{}' must be greater than {}",
-                        $setting,
+                    let msg = format!(
+                        "'{}{}' must be greater than {}",
+                        if is_arg { "--" } else { "" },
+                        setting,
                         format_duration(Duration::from_millis(limit))
-                    )));
+                    );
+                    return if is_arg {
+                        Err(OptionError::arg(msg))
+                    } else {
+                        Err(OptionError::config(msg))
+                    };
                 }
             }
 
-            if let Some(limit) = $high {
+            if let Some(limit) = high {
                 if value > limit {
-                    return Err(OptionError::arg(format!(
-                        "'--{}' must be less than {}",
-                        $setting,
+                    let msg = format!(
+                        "'{}{}' must be less than {}",
+                        if is_arg { "--" } else { "" },
+                        setting,
                         format_duration(Duration::from_millis(limit))
-                    )));
+                    );
+                    return if is_arg {
+                        Err(OptionError::arg(msg))
+                    } else {
+                        Err(OptionError::config(msg))
+                    };
                 }
             }
 
             Ok(value)
+        }
+
+        if let Some(to_parse) = $arg_expr {
+            let value = parse_arg_value!(try_parse_ms(to_parse), $setting)?;
+            validate_value(value, $setting, $low, $high, true)
         } else if let Some(to_parse) = $config_expr {
             let value = match to_parse {
                 StringOrNum::String(s) => parse_config_value!(try_parse_ms(s), $setting)?,
-                StringOrNum::Num(n) => *n,
+                StringOrNum::Num(n) => {
+                    let s = n.to_string();
+                    parse_config_value!(try_parse_ms(&s), $setting)?
+                }
             };
-
-            if let Some(limit) = $low {
-                if value < limit {
-                    return Err(OptionError::arg(format!(
-                        "'{}' must be greater than {}",
-                        $setting,
-                        format_duration(Duration::from_millis(limit))
-                    )));
-                }
-            }
-
-            if let Some(limit) = $high {
-                if value > limit {
-                    return Err(OptionError::arg(format!(
-                        "'{}' must be less than {}",
-                        $setting,
-                        format_duration(Duration::from_millis(limit))
-                    )));
-                }
-            }
-
-            Ok(value)
+            validate_value(value, $setting, $low, $high, false)
         } else {
             Ok($default_value)
         }
@@ -890,19 +888,77 @@ fn deprecated_warning(deprecated_field: &str, new_field: &str) {
     );
 }
 
-/// How quickly we update data.
-#[inline]
-fn get_update_rate(args: &BottomArgs, config: &Config) -> OptionResult<u64> {
-    const DEFAULT_REFRESH_RATE_IN_MILLISECONDS: u64 = 1000;
+/// Unified time configuration values, parsed once from CLI args and config file.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TimeConfig {
+    pub update_rate: Duration,
+    pub retention: Duration,
+    pub default_time_value: Duration,
+    pub time_interval: Duration,
+}
 
-    parse_ms_option!(
-        &args.general.rate,
-        config.flags.as_ref().and_then(|flags| flags.rate.as_ref()),
-        DEFAULT_REFRESH_RATE_IN_MILLISECONDS,
-        "rate",
-        Some(250),
-        None,
-    )
+impl TimeConfig {
+    /// Parse all time-related values in one pass from CLI args and config file.
+    /// This ensures consistent resolution of CLI vs config file priority,
+    /// and avoids redundant parsing or inconsistent defaults.
+    pub(crate) fn parse(args: &BottomArgs, config: &Config) -> OptionResult<Self> {
+        const DEFAULT_REFRESH_RATE_MS: u64 = 1000;
+        const DEFAULT_RETENTION_MS: u64 = 600 * 1000;
+        const DEFAULT_TIME_VALUE_MS: u64 = 60 * 1000;
+        const DEFAULT_TIME_INTERVAL_MS: u64 = 15 * 1000;
+
+        let retention_ms = parse_ms_option!(
+            &args.general.retention,
+            config
+                .flags
+                .as_ref()
+                .and_then(|flags| flags.retention.as_ref()),
+            DEFAULT_RETENTION_MS,
+            "retention",
+            None,
+            None,
+        )?;
+
+        let update_rate_ms = parse_ms_option!(
+            &args.general.rate,
+            config.flags.as_ref().and_then(|flags| flags.rate.as_ref()),
+            DEFAULT_REFRESH_RATE_MS,
+            "rate",
+            Some(250),
+            None,
+        )?;
+
+        let default_time_value_ms = parse_ms_option!(
+            &args.general.default_time_value,
+            config
+                .flags
+                .as_ref()
+                .and_then(|flags| flags.default_time_value.as_ref()),
+            DEFAULT_TIME_VALUE_MS,
+            "default_time_value",
+            Some(30000),
+            Some(retention_ms),
+        )?;
+
+        let time_interval_ms = parse_ms_option!(
+            &args.general.time_delta,
+            config
+                .flags
+                .as_ref()
+                .and_then(|flags| flags.time_delta.as_ref()),
+            DEFAULT_TIME_INTERVAL_MS,
+            "time_delta",
+            Some(1000),
+            Some(retention_ms),
+        )?;
+
+        Ok(Self {
+            update_rate: Duration::from_millis(update_rate_ms),
+            retention: Duration::from_millis(retention_ms),
+            default_time_value: Duration::from_millis(default_time_value_ms),
+            time_interval: Duration::from_millis(time_interval_ms),
+        })
+    }
 }
 
 fn get_temperature(args: &BottomArgs, config: &Config) -> OptionResult<TemperatureType> {
@@ -945,42 +1001,6 @@ fn get_default_cpu_selection(args: &BottomArgs, config: &Config) -> config::cpu:
         },
         None => config.cpu.as_ref().map(|c| c.default).unwrap_or_default(),
     }
-}
-
-#[inline]
-fn get_default_time_value(
-    args: &BottomArgs, config: &Config, retention_ms: u64,
-) -> OptionResult<u64> {
-    const DEFAULT_TIME_MILLISECONDS: u64 = 60 * 1000; // Defaults to 1 min.
-
-    parse_ms_option!(
-        &args.general.default_time_value,
-        config
-            .flags
-            .as_ref()
-            .and_then(|flags| flags.default_time_value.as_ref()),
-        DEFAULT_TIME_MILLISECONDS,
-        "default_time_value",
-        Some(30000),
-        Some(retention_ms),
-    )
-}
-
-#[inline]
-fn get_time_interval(args: &BottomArgs, config: &Config, retention_ms: u64) -> OptionResult<u64> {
-    const TIME_CHANGE_MILLISECONDS: u64 = 15 * 1000; // How much to increment each time
-
-    parse_ms_option!(
-        &args.general.time_delta,
-        config
-            .flags
-            .as_ref()
-            .and_then(|flags| flags.time_delta.as_ref()),
-        TIME_CHANGE_MILLISECONDS,
-        "time_delta",
-        Some(1000),
-        Some(retention_ms),
-    )
 }
 
 fn get_default_widget_and_count(
@@ -1170,22 +1190,6 @@ fn get_network_scale_type(args: &BottomArgs, config: &Config) -> AxisScaling {
     AxisScaling::Linear
 }
 
-fn get_retention(args: &BottomArgs, config: &Config) -> OptionResult<u64> {
-    const DEFAULT_RETENTION_MS: u64 = 600 * 1000; // Keep 10 minutes of data.
-
-    parse_ms_option!(
-        &args.general.retention,
-        config
-            .flags
-            .as_ref()
-            .and_then(|flags| flags.retention.as_ref()),
-        DEFAULT_RETENTION_MS,
-        "retention",
-        None,
-        None,
-    )
-}
-
 #[inline]
 fn parse_legend_position(
     arg: Option<&String>, cfg: Option<&String>, deprecated_cfg: Option<(&String, &'static str)>,
@@ -1272,8 +1276,8 @@ mod test {
         args::BottomArgs,
         canvas::components::time_series::LegendPosition,
         options::{
-            OptionError, config::flags::GeneralConfig, get_default_time_value, get_retention,
-            get_update_rate, parse_legend_position, try_parse_ms,
+            OptionError, config::flags::GeneralConfig, parse_legend_position, try_parse_ms,
+            TimeConfig,
         },
     };
 
@@ -1356,20 +1360,16 @@ mod test {
             let delta_args = vec!["btm", "--time_delta", "2 min"];
             let args = BottomArgs::parse_from(delta_args);
 
-            assert_eq!(
-                get_time_interval(&args, &config, 60 * 60 * 1000),
-                Ok(2 * 60 * 1000)
-            );
+            let time_config = TimeConfig::parse(&args, &config).unwrap();
+            assert_eq!(time_config.time_interval.as_millis() as u64, 2 * 60 * 1000);
         }
 
         {
             let default_time_args = vec!["btm", "--default_time_value", "300s"];
             let args = BottomArgs::parse_from(default_time_args);
 
-            assert_eq!(
-                get_default_time_value(&args, &config, 60 * 60 * 1000),
-                Ok(5 * 60 * 1000)
-            );
+            let time_config = TimeConfig::parse(&args, &config).unwrap();
+            assert_eq!(time_config.default_time_value.as_millis() as u64, 5 * 60 * 1000);
         }
     }
 
@@ -1381,20 +1381,16 @@ mod test {
             let delta_args = vec!["btm", "--time_delta", "120000"];
             let args = BottomArgs::parse_from(delta_args);
 
-            assert_eq!(
-                get_time_interval(&args, &config, 60 * 60 * 1000),
-                Ok(2 * 60 * 1000)
-            );
+            let time_config = TimeConfig::parse(&args, &config).unwrap();
+            assert_eq!(time_config.time_interval.as_millis() as u64, 2 * 60 * 1000);
         }
 
         {
             let default_time_args = vec!["btm", "--default_time_value", "300000"];
             let args = BottomArgs::parse_from(default_time_args);
 
-            assert_eq!(
-                get_default_time_value(&args, &config, 60 * 60 * 1000),
-                Ok(5 * 60 * 1000)
-            );
+            let time_config = TimeConfig::parse(&args, &config).unwrap();
+            assert_eq!(time_config.default_time_value.as_millis() as u64, 5 * 60 * 1000);
         }
     }
 
@@ -1413,19 +1409,11 @@ mod test {
 
         config.flags = Some(flags);
 
-        assert_eq!(
-            get_time_interval(&args, &config, 60 * 60 * 1000),
-            Ok(2 * 60 * 1000)
-        );
-
-        assert_eq!(
-            get_default_time_value(&args, &config, 60 * 60 * 1000),
-            Ok(5 * 60 * 1000)
-        );
-
-        assert_eq!(get_update_rate(&args, &config), Ok(1000));
-
-        assert_eq!(get_retention(&args, &config), Ok(600000));
+        let time_config = TimeConfig::parse(&args, &config).unwrap();
+        assert_eq!(time_config.time_interval.as_millis() as u64, 2 * 60 * 1000);
+        assert_eq!(time_config.default_time_value.as_millis() as u64, 5 * 60 * 1000);
+        assert_eq!(time_config.update_rate.as_millis() as u64, 1000);
+        assert_eq!(time_config.retention.as_millis() as u64, 600000);
     }
 
     #[test]
@@ -1443,19 +1431,11 @@ mod test {
 
         config.flags = Some(flags);
 
-        assert_eq!(
-            get_time_interval(&args, &config, 60 * 60 * 1000),
-            Ok(2 * 60 * 1000)
-        );
-
-        assert_eq!(
-            get_default_time_value(&args, &config, 60 * 60 * 1000),
-            Ok(5 * 60 * 1000)
-        );
-
-        assert_eq!(get_update_rate(&args, &config), Ok(1000));
-
-        assert_eq!(get_retention(&args, &config), Ok(600000));
+        let time_config = TimeConfig::parse(&args, &config).unwrap();
+        assert_eq!(time_config.time_interval.as_millis() as u64, 2 * 60 * 1000);
+        assert_eq!(time_config.default_time_value.as_millis() as u64, 5 * 60 * 1000);
+        assert_eq!(time_config.update_rate.as_millis() as u64, 1000);
+        assert_eq!(time_config.retention.as_millis() as u64, 600000);
     }
 
     #[test]
@@ -1473,19 +1453,11 @@ mod test {
 
         config.flags = Some(flags);
 
-        assert_eq!(
-            get_time_interval(&args, &config, 60 * 60 * 1000),
-            Ok(2 * 60 * 1000)
-        );
-
-        assert_eq!(
-            get_default_time_value(&args, &config, 60 * 60 * 1000),
-            Ok(5 * 60 * 1000)
-        );
-
-        assert_eq!(get_update_rate(&args, &config), Ok(1000));
-
-        assert_eq!(get_retention(&args, &config), Ok(600000));
+        let time_config = TimeConfig::parse(&args, &config).unwrap();
+        assert_eq!(time_config.time_interval.as_millis() as u64, 2 * 60 * 1000);
+        assert_eq!(time_config.default_time_value.as_millis() as u64, 5 * 60 * 1000);
+        assert_eq!(time_config.update_rate.as_millis() as u64, 1000);
+        assert_eq!(time_config.retention.as_millis() as u64, 600000);
     }
 
     fn create_app(args: BottomArgs) -> App {
@@ -1584,5 +1556,119 @@ mod test {
         // Case one: old non-XDG exists already, XDG var exists.
         // let case_3 = case_1;
         // assert_eq!(get_config_path(None), Some(case_1));
+    }
+
+    #[test]
+    fn test_rate_value_too_small_config() {
+        let args = BottomArgs::parse_from(["btm"]);
+        let mut config = Config::default();
+        let flags = GeneralConfig {
+            rate: Some(100.into()),
+            ..Default::default()
+        };
+        config.flags = Some(flags);
+
+        let result = TimeConfig::parse(&args, &config);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            OptionError::Config(msg) => {
+                assert!(msg.contains("'rate' must be greater than"));
+                assert!(msg.contains("250ms"));
+            }
+            _ => panic!("Expected Config error"),
+        }
+    }
+
+    #[test]
+    fn test_rate_value_too_small_arg() {
+        let args = BottomArgs::parse_from(["btm", "--rate", "100"]);
+        let config = Config::default();
+
+        let result = TimeConfig::parse(&args, &config);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            OptionError::Argument(msg) => {
+                assert!(msg.contains("'--rate' must be greater than"));
+                assert!(msg.contains("250ms"));
+            }
+            _ => panic!("Expected Argument error"),
+        }
+    }
+
+    #[test]
+    fn test_rate_invalid_string_config() {
+        let args = BottomArgs::parse_from(["btm"]);
+        let mut config = Config::default();
+        let flags = GeneralConfig {
+            rate: Some("invalid".to_string().into()),
+            ..Default::default()
+        };
+        config.flags = Some(flags);
+
+        let result = TimeConfig::parse(&args, &config);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            OptionError::Config(msg) => {
+                assert!(msg.contains("'rate' was set with an invalid value"));
+            }
+            _ => panic!("Expected Config error"),
+        }
+    }
+
+    #[test]
+    fn test_rate_invalid_string_arg() {
+        let args = BottomArgs::parse_from(["btm", "--rate", "invalid"]);
+        let config = Config::default();
+
+        let result = TimeConfig::parse(&args, &config);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            OptionError::Argument(msg) => {
+                assert!(msg.contains("'--rate' was set with an invalid value"));
+            }
+            _ => panic!("Expected Argument error"),
+        }
+    }
+
+    #[test]
+    fn test_rate_cli_overrides_config() {
+        let args = BottomArgs::parse_from(["btm", "--rate", "2000"]);
+        let mut config = Config::default();
+        let flags = GeneralConfig {
+            rate: Some("1s".to_string().into()),
+            ..Default::default()
+        };
+        config.flags = Some(flags);
+
+        let time_config = TimeConfig::parse(&args, &config).unwrap();
+        assert_eq!(time_config.update_rate.as_millis() as u64, 2000);
+    }
+
+    #[test]
+    fn test_rate_config_num_value() {
+        let args = BottomArgs::parse_from(["btm"]);
+        let mut config = Config::default();
+        let flags = GeneralConfig {
+            rate: Some(2000.into()),
+            ..Default::default()
+        };
+        config.flags = Some(flags);
+
+        let time_config = TimeConfig::parse(&args, &config).unwrap();
+        assert_eq!(time_config.update_rate.as_millis() as u64, 2000);
+    }
+
+    #[test]
+    fn test_rate_config_human_string() {
+        let args = BottomArgs::parse_from(["btm"]);
+        let mut config = Config::default();
+        let flags = GeneralConfig {
+            rate: Some("2s".to_string().into()),
+            ..Default::default()
+        };
+        config.flags = Some(flags);
+
+        let time_config = TimeConfig::parse(&args, &config).unwrap();
+        assert_eq!(time_config.update_rate.as_millis() as u64, 2000);
     }
 }
